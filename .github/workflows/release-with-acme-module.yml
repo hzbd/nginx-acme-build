@@ -119,6 +119,11 @@ jobs:
     permissions:
       contents: read
     timeout-minutes: 60
+    # Container jobs default to `sh` (dash), which on Debian 12 / Ubuntu 22.04
+    # does not support `set -o pipefail`; pin bash for all run steps.
+    defaults:
+      run:
+        shell: bash
 
     steps:
       - name: Checkout Repository
@@ -293,6 +298,9 @@ jobs:
     permissions:
       contents: read
     timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
 
     steps:
       - name: Checkout Repository
