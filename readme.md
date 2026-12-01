@@ -4,9 +4,11 @@
 
 [![Build and Release NGINX ACME Module](https://github.com/hzbd/nginx-acme-build/actions/workflows/release-with-acme-module.yml/badge.svg)](https://github.com/hzbd/nginx-acme-build/actions/workflows/release-with-acme-module.yml)
 
-This repository uses GitHub Actions to automatically build a **fully portable, self-contained NGINX package**. It comes bundled with the official [Nginx-ACME](https://github.com/nginx/nginx-acme) module and is compiled on Debian 12 and 13 to ensure broad compatibility.
+This repository uses GitHub Actions to automatically build a **fully portable, self-contained NGINX package**. It comes bundled with the official [Nginx-ACME](https://github.com/nginx/nginx-acme) module and is compiled for **Debian 12 / 13**, **Ubuntu 22.04 / 24.04**, and **macOS (Apple Silicon / arm64)**.
 
-The core design principle is **zero system dependencies**. By compiling NGINX with **relative paths**, this workflow produces a package that does not rely on standard system directories (like `/etc/nginx` or `/var/log/nginx`). You can run it on any compatible Linux system without installing NGINX first.
+The core design principle is **portable relative paths**. By compiling NGINX with **relative paths**, this workflow produces a package that does not rely on standard system directories (like `/etc/nginx` or `/var/log/nginx`). You can unpack it anywhere on Linux or macOS and run it directly via `nginxctl.sh`.
+
+> **Note on Windows:** Upstream `nginx/nginx-acme` currently relies on Unix-only APIs (`std::os::unix`, POSIX sockets, `timegm`), so native Windows builds are not supported. Windows 11 users can run the Ubuntu/Debian builds inside WSL2.
 
 ## ✨ Core Features
 
@@ -44,8 +46,11 @@ The downloaded package is designed to be managed entirely through the included `
 ### Step 1: Download and Unpack
 
 1.  Go to this repository's **[Releases Page](https://github.com/hzbd/nginx-acme-build/releases)**.
-2.  Download the archive that matches your server's Debian version (e.g., `...-debian12.tar.gz`).
-3.  Unpack the archive on your server:
+2.  Download the archive that matches your OS:
+    -   Debian: `...-debian12.tar.gz`, `...-debian13.tar.gz`
+    -   Ubuntu: `...-ubuntu22.04.tar.gz`, `...-ubuntu24.04.tar.gz`
+    -   macOS (Apple Silicon): `...-macos-arm64.tar.gz` (requires Homebrew runtime libraries: `brew install openssl@3 pcre2`)
+3.  Unpack the archive:
     ```bash
     tar -xzf <archive-name>.tar.gz
     cd nginx_acme
@@ -62,7 +67,7 @@ The downloaded package is designed to be managed entirely through the included `
 
 ### Step 3: Manage NGINX with `nginxctl.sh`
 
-This script is your primary tool for controlling the NGINX service.
+This script works on both Linux (Debian/Ubuntu) and macOS and automatically detects its own directory (no hardcoded path edits required; you can still override `NGINX_HOME`, `NGINX_CONF`, or `PID_FILE` via environment variables).
 
 1.  **Make the script executable (only needed once)**:
     ```bash
@@ -70,7 +75,7 @@ This script is your primary tool for controlling the NGINX service.
     ```
 
 2.  **Use the script's commands**:
-    -   **Test configuration:** The script will automatically test the configuration before starting or reloading to prevent errors.
+    -   **Test configuration:** The script will automatically test the configuration before starting, reloading, or restarting to prevent errors.
         ```bash
         ./nginxctl.sh test
         ```
@@ -86,6 +91,14 @@ This script is your primary tool for controlling the NGINX service.
         ```bash
         ./nginxctl.sh reload
         ```
+    -   **Restart NGINX gracefully:**
+        ```bash
+        ./nginxctl.sh restart
+        ```
+    -   **Reopen log files:**
+        ```bash
+        ./nginxctl.sh reopen
+        ```
     -   **Stop gracefully (waits for connections to finish):**
         ```bash
         ./nginxctl.sh quit
@@ -93,6 +106,10 @@ This script is your primary tool for controlling the NGINX service.
     -   **Stop immediately:**
         ```bash
         ./nginxctl.sh stop
+        ```
+    -   **Show version and build flags:**
+        ```bash
+        ./nginxctl.sh version
         ```
 
 ## ⚠️ Portability Disclaimer

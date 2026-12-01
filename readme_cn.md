@@ -4,9 +4,11 @@
 
 [![Build and Release NGINX Package](https://github.com/hzbd/nginx-acme-build/actions/workflows/release-with-acme-module.yml/badge.svg)](https://github.com/hzbd/nginx-acme-build/actions/workflows/release-with-acme-module.yml)
 
-本项目使用 GitHub Actions 自动构建一个**完全可移植、自包含的 NGINX 软件包**。该软件包内置了官方的 [Nginx-ACME](https://github.com/nginx/nginx-acme) 模块，并在 Debian 12 和 13 环境下编译，以确保广泛的兼容性。
+本项目使用 GitHub Actions 自动构建一个**完全可移植、自包含的 NGINX 软件包**。该软件包内置了官方的 [Nginx-ACME](https://github.com/nginx/nginx-acme) 模块，目前支持 **Debian 12 / 13**、**Ubuntu 22.04 / 24.04** 和 **macOS（Apple Silicon / arm64）** 构建。
 
-这个工作流的核心设计理念是**“零系统依赖”**。它通过在编译时指定**相对路径**，创建了一个不依赖于系统目录结构（如 `/etc/nginx` 或 `/var/log/nginx`）的 NGINX 环境。您无需在服务器上安装 NGINX，下载解压后即可直接运行。
+这个工作流的核心设计理念是**可移植相对路径**。它通过在编译时指定**相对路径**，创建了一个不依赖于系统目录结构（如 `/etc/nginx` 或 `/var/log/nginx`）的 NGINX 环境。在 Linux 或 macOS 上下载解压到任意目录后，即可通过 `nginxctl.sh` 直接管理运行。
+
+> **关于 Windows 说明**：上游 `nginx/nginx-acme` 源码目前依赖纯 Unix 接口（`std::os::unix`、POSIX socket、`timegm`），暂不支持原生 Windows 构建。Windows 11 用户可通过 WSL2 直接运行 Ubuntu / Debian 构建产物。
 
 ## ✨ 核心特性
 
@@ -44,13 +46,16 @@ nginx_acme/
 ### 第一步：下载并解压
 
 1.  访问本仓库的 **[Releases 页面](https://github.com/hzbd/nginx-acme-build/releases)**。
-2.  从 "Assets" 区域下载与您服务器 Debian 版本相匹配的压缩包 (例如 `...-debian12.tar.gz`)。
-3.  在您的服务器上解压文件：
+2.  从 "Assets" 区域下载与您操作系统相匹配的压缩包：
+    -   Debian：`...-debian12.tar.gz`、`...-debian13.tar.gz`
+    -   Ubuntu：`...-ubuntu22.04.tar.gz`、`...-ubuntu24.04.tar.gz`
+    -   macOS (Apple Silicon)：`...-macos-arm64.tar.gz`（需提前通过 Homebrew 安装运行时依赖：`brew install openssl@3 pcre2`）
+3.  解压文件：
     ```bash
     tar -xzf <archive-name>.tar.gz
     cd nginx_acme
     ```
-    **重要提示**: 如果您的系统上已通过 `apt` 安装了 NGINX，请先停止并禁用它 (`sudo systemctl stop nginx`)，以释放 80 和 443 端口。
+    **重要提示**: 如果您的系统上已通过 `apt` 或 Homebrew 安装了 NGINX，请先停止并禁用它（如 `sudo systemctl stop nginx` 或 `brew services stop nginx`），以释放 80 和 443 端口。
 
 ### 第二步：配置您的网站
 
@@ -63,7 +68,7 @@ nginx_acme/
 
 ### 第三步：使用 `nginxctl.sh` 管理 NGINX
 
-此脚本是您控制 NGINX 服务的主要工具。
+此脚本兼容 Linux（Debian / Ubuntu）与 macOS，会自动识别脚本所在目录作为运行根目录（无需手动修改路径；也支持通过环境变量 `NGINX_HOME`、`NGINX_CONF`、`PID_FILE` 覆盖）。
 
 1.  **赋予执行权限 (仅需一次)**:
     ```bash
@@ -71,7 +76,7 @@ nginx_acme/
     ```
 
 2.  **使用脚本命令**:
-    -   **测试配置**: 脚本在启动或重载前会自动测试配置，以防出错。
+    -   **测试配置**: 脚本在启动、重载或重启前会自动测试配置，以防出错。
         ```bash
         ./nginxctl.sh test
         ```
@@ -87,6 +92,14 @@ nginx_acme/
         ```bash
         ./nginxctl.sh reload
         ```
+    -   **平滑重启**:
+        ```bash
+        ./nginxctl.sh restart
+        ```
+    -   **重新打开日志文件**:
+        ```bash
+        ./nginxctl.sh reopen
+        ```
     -   **平滑停止 (等待当前连接处理完毕)**:
         ```bash
         ./nginxctl.sh quit
@@ -94,6 +107,10 @@ nginx_acme/
     -   **立即停止**:
         ```bash
         ./nginxctl.sh stop
+        ```
+    -   **查看版本与编译参数**:
+        ```bash
+        ./nginxctl.sh version
         ```
 
 ## ⚠️ 重要提示：关于可移植性

@@ -1,7 +1,7 @@
 #
-# GitHub Actions Workflow to build NGINX packages for multiple Debian versions.
-# This approach uses dynamic linking against the system's libraries for better
-# integration, smaller package size, and easier security patch management via `apt`.
+# GitHub Actions Workflow to build NGINX packages for Linux (Debian, Ubuntu) and macOS.
+# This approach uses dynamic linking against the system's (or Homebrew's on macOS)
+# libraries for better integration, smaller package size, and easier security patching.
 #
 
 name: Build and Release NGINX with ACME Module Package
@@ -90,25 +90,32 @@ jobs:
             echo "version=$LATEST_STABLE" >> "$GITHUB_OUTPUT"
           fi
 
-  # This job builds the NGINX binary and the ACME module for different
-  # Debian versions in parallel using a matrix strategy.
-  build-debian:
+  # This job builds the NGINX binary and the ACME module for Debian and Ubuntu
+  # versions in parallel using a container matrix strategy.
+  build-linux:
     name: Build for ${{ matrix.os_name }}
     needs: check-for-new-version
     if: needs.check-for-new-version.outputs.should_build == 'true'
     runs-on: ubuntu-latest
 
-    # Define the matrix to run this job for each specified Debian version.
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os_name: Debian 12 (Bookworm)
-            os_tag: '12'
+            container_image: debian:12
+            artifact_suffix: debian12
           - os_name: Debian 13 (Trixie)
-            os_tag: '13'
+            container_image: debian:13
+            artifact_suffix: debian13
+          - os_name: Ubuntu 22.04 (Jammy)
+            container_image: ubuntu:22.04
+            artifact_suffix: ubuntu22.04
+          - os_name: Ubuntu 24.04 (Noble)
+            container_image: ubuntu:24.04
+            artifact_suffix: ubuntu24.04
 
-    # Use the matrix variable to select the correct Docker container.
-    container: debian:${{ matrix.os_tag }}
+    container: ${{ matrix.container_image }}
     permissions:
       contents: read
     timeout-minutes: 60
@@ -116,14 +123,16 @@ jobs:
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v5
+
       - name: Install Build Dependencies
         run: |
+          export DEBIAN_FRONTEND=noninteractive
           apt-get update
           # libclang-dev is required by nginx-acme's bindgen; libssl-dev for
           # dynamic linking against the system's OpenSSL.
           apt-get install -y --no-install-recommends \
             build-essential libclang-dev pkg-config libpcre2-dev zlib1g-dev libssl-dev \
-            wget git curl ca-certificates
+            git curl ca-certificates
 
       - name: Install Rust Toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
@@ -132,10 +141,11 @@ jobs:
         env:
           NGINX_VERSION: ${{ needs.check-for-new-version.outputs.version }}
         run: |
-          wget -q https://nginx.org/download/nginx-$NGINX_VERSION.tar.gz
-          tar -zxf nginx-$NGINX_VERSION.tar.gz
+          set -euo pipefail
+          curl -fsSLO "https://nginx.org/download/nginx-$NGINX_VERSION.tar.gz"
+          tar -zxf "nginx-$NGINX_VERSION.tar.gz"
           git clone --depth 1 https://github.com/nginx/nginx-acme.git
-          cd nginx-$NGINX_VERSION
+          cd "nginx-$NGINX_VERSION"
 
           BUILD_PATH=$(pwd)
           CC_OPT_VALUE="-g -O2 -ffile-prefix-map=$BUILD_PATH=. -fstack-protector-strong -Wformat -Werror=format-security -Wp,-D_FORTIFY_SOURCE=2 -fPIC"
@@ -176,12 +186,13 @@ jobs:
 
           make
 
-      - name: Package Artifacts
+      - name: Package and Verify Artifacts
         env:
           NGINX_VERSION: ${{ needs.check-for-new-version.outputs.version }}
-          OS_TAG: ${{ matrix.os_tag }}
+          ARTIFACT_SUFFIX: ${{ matrix.artifact_suffix }}
           OS_NAME: ${{ matrix.os_name }}
         run: |
+          set -euo pipefail
           SOURCE_DIR="nginx-$NGINX_VERSION"
           MODULE_PATH="$SOURCE_DIR/objs/ngx_http_acme_module.so"
           NGINX_BINARY_PATH="$SOURCE_DIR/objs/nginx"
@@ -195,7 +206,7 @@ jobs:
           mkdir -p "$PACKAGE_BASE_DIR/sbin"
           mkdir -p "$PACKAGE_BASE_DIR/modules"
           mkdir -p "$PACKAGE_BASE_DIR/vhost"
-          mkdir -p "$PACKAGE_BASE_DIR/acme"
+          mkdir -p "$PACKAGE_BASE_DIR/acme/challenge-root"
           mkdir -p "$PACKAGE_BASE_DIR/logs"
           mkdir -p "$PACKAGE_BASE_DIR/run"
           mkdir -p "$PACKAGE_BASE_DIR/temp/body"
@@ -207,11 +218,6 @@ jobs:
           cp "$NGINX_BINARY_PATH" "$PACKAGE_BASE_DIR/sbin/nginx"
           cp "$MODULE_PATH" "$PACKAGE_BASE_DIR/modules/ngx_http_acme_module.so"
           cp "$SOURCE_DIR/conf/mime.types" "$PACKAGE_BASE_DIR/"
-
-          echo -e "-----------------debug-------------------"
-          pwd
-          ls -alh
-          echo -e "------------------end--------------------"
 
           cp conf/nginx.conf "$PACKAGE_BASE_DIR/nginx.conf"
           cp conf/default.conf.example "$PACKAGE_BASE_DIR/vhost/default.conf.example"
@@ -227,40 +233,236 @@ jobs:
           acme_module_commit=$ACME_COMMIT
           build_date=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
           build_os=$OS_NAME
+          build_arch=$(uname -m)
           EOF
 
           cat <<'EOF' > "$PACKAGE_BASE_DIR/README.txt"
-          Usage: ./nginxctl.sh {start|stop|quit|reload|test|status}
+          Usage: ./nginxctl.sh {start|stop|quit|reload|restart|reopen|test|status|version}
           Commands:
             start   - Start NGINX (tests config first)
             stop    - Stop NGINX immediately (fast shutdown)
             quit    - Stop NGINX gracefully
             reload  - Reload configuration (tests config first)
+            restart - Restart NGINX (tests config first)
+            reopen  - Reopen log files
             test    - Test NGINX configuration
             status  - Show NGINX process status
+            version - Show NGINX version and build flags
           EOF
 
-          # Use the matrix variable to create a uniquely named archive.
-          ARTIFACT_NAME="nginx-${NGINX_VERSION}-acme-debian${OS_TAG}.tar.gz"
+          # Smoke-test the packaged binary and dynamic module on a temporary copy
+          # so generated logs or ACME state are never baked into the archive.
+          SMOKE_DIR=$(mktemp -d)
+          cp -R "$PACKAGE_BASE_DIR" "$SMOKE_DIR/"
+          "$SMOKE_DIR/$PACKAGE_BASE_DIR/sbin/nginx" -V
+          ldd "$SMOKE_DIR/$PACKAGE_BASE_DIR/sbin/nginx"
+          ldd "$SMOKE_DIR/$PACKAGE_BASE_DIR/modules/ngx_http_acme_module.so"
+          "$SMOKE_DIR/$PACKAGE_BASE_DIR/nginxctl.sh" test
+          rm -rf "$SMOKE_DIR"
+
+          ARTIFACT_NAME="nginx-${NGINX_VERSION}-acme-${ARTIFACT_SUFFIX}.tar.gz"
           tar -czf "$ARTIFACT_NAME" "$PACKAGE_BASE_DIR"
 
           ARTIFACT_DIR=artifact
           mkdir -p "$ARTIFACT_DIR"
           mv "$ARTIFACT_NAME" "$ARTIFACT_DIR/"
-          sha256sum "$ARTIFACT_DIR/$ARTIFACT_NAME" > "$ARTIFACT_DIR/$ARTIFACT_NAME.sha256"
+          (cd "$ARTIFACT_DIR" && sha256sum "$ARTIFACT_NAME" > "$ARTIFACT_NAME.sha256")
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
-          # Use a unique name for the artifact to prevent conflicts between matrix jobs.
-          name: nginx-package-debian${{ matrix.os_tag }}
+          name: nginx-package-${{ matrix.artifact_suffix }}
           path: artifact/
 
-  # This job runs only after all matrix build jobs have succeeded. It collects
+  # This job builds the NGINX binary and the ACME module for macOS using
+  # Homebrew's OpenSSL 3 and PCRE2.
+  build-macos:
+    name: Build for ${{ matrix.os_name }}
+    needs: check-for-new-version
+    if: needs.check-for-new-version.outputs.should_build == 'true'
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os_name: macOS 15 (arm64)
+            runner: macos-15
+            artifact_suffix: macos-arm64
+
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v5
+
+      - name: Install Build Dependencies
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: |
+          brew install openssl@3 pcre2 pkgconf
+
+      - name: Install Rust Toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+
+      - name: Download and Build (Dynamically Linked)
+        env:
+          NGINX_VERSION: ${{ needs.check-for-new-version.outputs.version }}
+        run: |
+          set -euo pipefail
+          OPENSSL_PREFIX="$(brew --prefix openssl@3)"
+          PCRE2_PREFIX="$(brew --prefix pcre2)"
+
+          # Pin both NGINX and nginx-acme's openssl-sys to the exact same
+          # Homebrew OpenSSL 3 prefix to prevent OpenSSL 4.x mismatches.
+          export OPENSSL_DIR="$OPENSSL_PREFIX"
+          export PKG_CONFIG_PATH="$OPENSSL_PREFIX/lib/pkgconfig:$PCRE2_PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+
+          XCODE_LIBCLANG="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib"
+          if [ -f "$XCODE_LIBCLANG/libclang.dylib" ]; then
+            export LIBCLANG_PATH="$XCODE_LIBCLANG"
+          fi
+
+          curl -fsSLO "https://nginx.org/download/nginx-$NGINX_VERSION.tar.gz"
+          tar -zxf "nginx-$NGINX_VERSION.tar.gz"
+          git clone --depth 1 https://github.com/nginx/nginx-acme.git
+          cd "nginx-$NGINX_VERSION"
+
+          BUILD_PATH=$(pwd)
+          CC_OPT_VALUE="-g -O2 -ffile-prefix-map=$BUILD_PATH=. -fstack-protector-strong -Wformat -Werror=format-security -I$OPENSSL_PREFIX/include -I$PCRE2_PREFIX/include -fPIC"
+          LD_OPT_VALUE="-L$OPENSSL_PREFIX/lib -L$PCRE2_PREFIX/lib -Wl,-rpath,$OPENSSL_PREFIX/lib -Wl,-rpath,$PCRE2_PREFIX/lib"
+
+          ./configure \
+            --with-cc-opt="$CC_OPT_VALUE" \
+            --with-ld-opt="$LD_OPT_VALUE" \
+            --prefix=.. \
+            --conf-path=nginx.conf \
+            --http-log-path=logs/access.log \
+            --error-log-path=logs/error.log \
+            --lock-path=run/nginx.lock \
+            --pid-path=run/nginx.pid \
+            --modules-path=modules \
+            --http-client-body-temp-path=temp/body \
+            --http-fastcgi-temp-path=temp/fastcgi \
+            --http-proxy-temp-path=temp/proxy \
+            --http-scgi-temp-path=temp/scgi \
+            --http-uwsgi-temp-path=temp/uwsgi \
+            --with-compat \
+            --with-pcre-jit \
+            --with-threads \
+            --with-http_ssl_module \
+            --with-http_stub_status_module \
+            --with-http_realip_module \
+            --with-http_auth_request_module \
+            --with-http_v2_module \
+            --with-http_gzip_static_module \
+            --with-http_sub_module \
+            --with-http_slice_module \
+            --with-stream \
+            --with-stream_ssl_module \
+            --with-stream_ssl_preread_module \
+            --with-stream_realip_module \
+            --add-dynamic-module=../nginx-acme/
+
+          make
+
+      - name: Package and Verify Artifacts
+        env:
+          NGINX_VERSION: ${{ needs.check-for-new-version.outputs.version }}
+          ARTIFACT_SUFFIX: ${{ matrix.artifact_suffix }}
+          OS_NAME: ${{ matrix.os_name }}
+        run: |
+          set -euo pipefail
+          SOURCE_DIR="nginx-$NGINX_VERSION"
+          MODULE_PATH="$SOURCE_DIR/objs/ngx_http_acme_module.so"
+          NGINX_BINARY_PATH="$SOURCE_DIR/objs/nginx"
+
+          if [ ! -f "$MODULE_PATH" ] || [ ! -f "$NGINX_BINARY_PATH" ]; then
+            echo "::error::Build failed! Required files were not created."
+            exit 1
+          fi
+
+          PACKAGE_BASE_DIR="nginx_acme"
+          mkdir -p "$PACKAGE_BASE_DIR/sbin"
+          mkdir -p "$PACKAGE_BASE_DIR/modules"
+          mkdir -p "$PACKAGE_BASE_DIR/vhost"
+          mkdir -p "$PACKAGE_BASE_DIR/acme/challenge-root"
+          mkdir -p "$PACKAGE_BASE_DIR/logs"
+          mkdir -p "$PACKAGE_BASE_DIR/run"
+          mkdir -p "$PACKAGE_BASE_DIR/temp/body"
+          mkdir -p "$PACKAGE_BASE_DIR/temp/proxy"
+          mkdir -p "$PACKAGE_BASE_DIR/temp/fastcgi"
+          mkdir -p "$PACKAGE_BASE_DIR/temp/scgi"
+          mkdir -p "$PACKAGE_BASE_DIR/temp/uwsgi"
+
+          cp "$NGINX_BINARY_PATH" "$PACKAGE_BASE_DIR/sbin/nginx"
+          cp "$MODULE_PATH" "$PACKAGE_BASE_DIR/modules/ngx_http_acme_module.so"
+          cp "$SOURCE_DIR/conf/mime.types" "$PACKAGE_BASE_DIR/"
+
+          cp conf/nginx.conf "$PACKAGE_BASE_DIR/nginx.conf"
+          cp conf/default.conf.example "$PACKAGE_BASE_DIR/vhost/default.conf.example"
+          cp nginxctl.sh "$PACKAGE_BASE_DIR/nginxctl.sh"
+
+          chmod +x "$PACKAGE_BASE_DIR/nginxctl.sh"
+
+          ACME_COMMIT=$(git -C nginx-acme rev-parse HEAD)
+          cat > "$PACKAGE_BASE_DIR/BUILD-INFO" <<EOF
+          nginx_version=$NGINX_VERSION
+          acme_module_commit=$ACME_COMMIT
+          build_date=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+          build_os=$OS_NAME
+          build_arch=$(uname -m)
+          EOF
+
+          cat <<'EOF' > "$PACKAGE_BASE_DIR/README.txt"
+          macOS runtime prerequisites (Homebrew):
+            brew install openssl@3 pcre2
+
+          Usage: ./nginxctl.sh {start|stop|quit|reload|restart|reopen|test|status|version}
+          Commands:
+            start   - Start NGINX (tests config first)
+            stop    - Stop NGINX immediately (fast shutdown)
+            quit    - Stop NGINX gracefully
+            reload  - Reload configuration (tests config first)
+            restart - Restart NGINX (tests config first)
+            reopen  - Reopen log files
+            test    - Test NGINX configuration
+            status  - Show NGINX process status
+            version - Show NGINX version and build flags
+          EOF
+
+          # Smoke-test the packaged binary and dynamic module on a temporary copy
+          # so generated logs or ACME state are never baked into the archive.
+          SMOKE_DIR=$(mktemp -d)
+          cp -R "$PACKAGE_BASE_DIR" "$SMOKE_DIR/"
+          "$SMOKE_DIR/$PACKAGE_BASE_DIR/sbin/nginx" -V
+          otool -L "$SMOKE_DIR/$PACKAGE_BASE_DIR/sbin/nginx"
+          otool -L "$SMOKE_DIR/$PACKAGE_BASE_DIR/modules/ngx_http_acme_module.so"
+          "$SMOKE_DIR/$PACKAGE_BASE_DIR/nginxctl.sh" test
+          rm -rf "$SMOKE_DIR"
+
+          ARTIFACT_NAME="nginx-${NGINX_VERSION}-acme-${ARTIFACT_SUFFIX}.tar.gz"
+          COPYFILE_DISABLE=1 tar -czf "$ARTIFACT_NAME" "$PACKAGE_BASE_DIR"
+
+          ARTIFACT_DIR=artifact
+          mkdir -p "$ARTIFACT_DIR"
+          mv "$ARTIFACT_NAME" "$ARTIFACT_DIR/"
+          (cd "$ARTIFACT_DIR" && shasum -a 256 "$ARTIFACT_NAME" > "$ARTIFACT_NAME.sha256")
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nginx-package-${{ matrix.artifact_suffix }}
+          path: artifact/
+
+  # This job runs only after all build jobs have succeeded. It collects
   # all the generated packages and publishes them to a single GitHub Release.
   create-release:
     name: Create GitHub Release
-    needs: [check-for-new-version, build-debian]
+    needs: [check-for-new-version, build-linux, build-macos]
     if: needs.check-for-new-version.outputs.should_build == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -288,7 +490,7 @@ jobs:
           echo "### SHA256 Checksums" > release-body.md
           echo '```' >> release-body.md
           # Combine all checksum files into the release body.
-          find ./dist -name "*.sha256" -exec cat {} + >> release-body.md
+          find ./dist -name "*.sha256" -exec cat {} + | sort -k2 >> release-body.md
           echo '```' >> release-body.md
           {
             echo "body<<EOF"
