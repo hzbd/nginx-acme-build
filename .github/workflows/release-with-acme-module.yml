@@ -102,18 +102,26 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Debian's gcc does not inject _FORTIFY_SOURCE, so it is passed
+          # explicitly. Ubuntu's gcc already defines it when optimizing
+          # (level 2 on jammy, level 3 on noble); passing our own value on
+          # noble would trip `-Werror` via "_FORTIFY_SOURCE redefined".
           - os_name: Debian 12 (Bookworm)
             container_image: debian:12
             artifact_suffix: debian12
+            fortify_cc_opt: '-Wp,-D_FORTIFY_SOURCE=2'
           - os_name: Debian 13 (Trixie)
             container_image: debian:13
             artifact_suffix: debian13
+            fortify_cc_opt: '-Wp,-D_FORTIFY_SOURCE=2'
           - os_name: Ubuntu 22.04 (Jammy)
             container_image: ubuntu:22.04
             artifact_suffix: ubuntu22.04
+            fortify_cc_opt: ''
           - os_name: Ubuntu 24.04 (Noble)
             container_image: ubuntu:24.04
             artifact_suffix: ubuntu24.04
+            fortify_cc_opt: ''
 
     container: ${{ matrix.container_image }}
     permissions:
@@ -145,6 +153,7 @@ jobs:
       - name: Download and Build (Dynamically Linked)
         env:
           NGINX_VERSION: ${{ needs.check-for-new-version.outputs.version }}
+          FORTIFY_CC_OPT: ${{ matrix.fortify_cc_opt }}
         run: |
           set -euo pipefail
           curl -fsSLO "https://nginx.org/download/nginx-$NGINX_VERSION.tar.gz"
@@ -153,7 +162,10 @@ jobs:
           cd "nginx-$NGINX_VERSION"
 
           BUILD_PATH=$(pwd)
-          CC_OPT_VALUE="-g -O2 -ffile-prefix-map=$BUILD_PATH=. -fstack-protector-strong -Wformat -Werror=format-security -Wp,-D_FORTIFY_SOURCE=2 -fPIC"
+          CC_OPT_VALUE="-g -O2 -ffile-prefix-map=$BUILD_PATH=. -fstack-protector-strong -Wformat -Werror=format-security -fPIC"
+          if [ -n "$FORTIFY_CC_OPT" ]; then
+            CC_OPT_VALUE="$CC_OPT_VALUE $FORTIFY_CC_OPT"
+          fi
 
           # Configure NGINX for a portable layout, linking against system libraries.
           # The ACME module is built as a dynamic module (`.so` file).
